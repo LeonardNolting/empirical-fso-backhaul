@@ -8,13 +8,18 @@ use crate::tiles::{load_tile, TileRegion};
 use crate::transform::TileSpacePositionAcrossTiles;
 use clap::Parser;
 use indicatif::*;
+use rand::distr::{Bernoulli, Distribution, StandardUniform, Uniform};
+use rand::rngs::SmallRng;
+use rand::{make_rng, Rng, RngExt};
 use rayon::iter::ParallelIterator;
 use rayon::prelude::IntoParallelRefIterator;
+use std::f64::consts::TAU;
 use std::fs::File;
 use std::io;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use rand_distr::Normal;
 use tokio::fs::create_dir_all;
 
 pub mod cli;
@@ -72,8 +77,84 @@ pub fn node_rays(nodes: &[Node], max_length_km: f64) -> impl Iterator<Item = Ray
     })
 }
 
+fn wobble_nodes(
+    nodes: &[Node],
+    rng: &mut impl Rng,
+    distribution: &impl Distribution<[f64; 3]>,
+) -> Vec<Node> {
+    nodes
+        .iter()
+        .map(|node| {
+            let [dx, dy, dz] = distribution.sample(rng);
+            Node {
+                x: node.x + dx,
+                y: node.y + dy,
+                z: node.z + dz,
+                ..*node
+            }
+        })
+        .collect()
+}
+
+struct ProductDistribution<D1, D2>(D1, D2);
+
+impl<T1, T2, D1: Distribution<T1>, D2: Distribution<T2>> Distribution<(T1, T2)>
+    for ProductDistribution<D1, D2>
+{
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (T1, T2) {
+        (self.0.sample(rng), self.1.sample(rng))
+    }
+}
+
+struct PolarDistribution<Angle, Radius>(Angle, Radius);
+
+impl<Angle: Distribution<f64>, Radius: Distribution<f64>> Distribution<(f64, f64)>
+    for PolarDistribution<Angle, Radius>
+{
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> (f64, f64) {
+        let angle = self.0.sample(rng);
+        let radius = self.1.sample(rng);
+        let (unit_x, unit_y) = angle.sin_cos();
+        (unit_x * radius, unit_y * radius)
+    }
+}
+
+struct SegmentedDistribution {
+    points: Vec<(f64, f64)>,
+}
+
+impl SegmentedDistribution {
+    fn new(points: Vec<(f64, f64)>) -> Self {
+        assert_eq!(points.last().unwrap().1, 1.0);
+        assert!(points.is_sorted_by_key(|point| point.0));
+        assert!(points.is_sorted_by_key(|point| point.1));
+        Self { points }
+    }
+}
+
+impl Distribution<f64> for SegmentedDistribution {
+    fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> f64 {
+        let u: f64 = rng.sample(StandardUniform);
+        match self
+            .points
+            .binary_search_by(|point| point.1.partial_cmp(&u).unwrap())
+        {
+            Ok(index) => self.points[index].0,
+            Err(index) => match index.checked_sub(1) {
+                Some(index) => {
+                    // println!("u: {u}, points: {:?}, index: {index}", self.points);
+                    let (x1, y1) = self.points[index];
+                    let (x2, y2) = self.points[index + 1];
+                    x1 + (x2 - x1) * (u - y1) / (y2 - y1)
+                }
+                None => self.points[0].0,
+            },
+        }
+    }
+}
+
 #[tokio::main]
-#[allow(unreachable_code)]
+#[allow(unused)]
 async fn main() {
     let Args {
         max_link_length,
@@ -141,93 +222,142 @@ async fn main() {
         }
     }
 
-    let start = Instant::now();
-    let rays = node_rays(&nodes, max_link_length_km).collect::<Vec<_>>();
-    println!(
-        "collected {:?} rays in {:?} for {:?}",
-        rays.len(),
-        start.elapsed(),
-        region_name
-    );
+    let mut rng = make_rng::<SmallRng>();
+    // database horizontal error, normalized
+    let radius_distribution_points = vec![(0.0, 0.25), (13.5, 0.82), (18.0, 0.95), (25.0, 1.0)];
+    // let radius_distribution = SegmentedDistribution::new(radius_distribution_points);
+    let radius_distribution = Normal::new(0.0, 1000.0).unwrap();
+    let vertical_distribution_points = vec![
+        (0.0, 0.22),
+        (2.0, 0.6),
+        (4.0, 0.8),
+        (5.0, 0.85),
+        (10.0, 0.98),
+        (15.0, 0.99),
+        (25.0, 1.0),
+    ];
 
-    let is_free = rays
-        .iter()
-        .map(|_| AtomicBool::new(true))
-        .collect::<Vec<_>>();
-    let start = Instant::now();
+    // for _ in 0..100 {
+    //     println!("{}", radius_distribution.sample(&mut rng));
+    // }
+    // return;
 
-    let (total_tile_ray_count, checked_tile_ray_count) = region
-        .par_coordinates()
-        .progress_count(region.area() as u64)
-        .map(|tile_coordinates| {
-            (
-                tile_coordinates,
-                load_tile(&tiles_directory, tile_coordinates),
-            )
-        })
-        .map(|(tile_coordinates, tile)| {
-            let tile_rays =
-                par_tile_rays_for_tile(tile_coordinates, rays.par_iter().map(|ray| ray.as_ray_2()));
+    let horizontal_distribution =
+        PolarDistribution(Uniform::new(0.0, TAU).unwrap(), radius_distribution);
+    // let vertical_distribution = ProductDistribution(
+    //     SegmentedDistribution::new(vertical_distribution_points),
+    //     Bernoulli::new(0.5).unwrap(),
+    // )
+    let vertical_distribution = Uniform::new_inclusive(0.0, 0.0).unwrap();
+    let distribution = ProductDistribution(horizontal_distribution, vertical_distribution)
+        .map(|((x, y), z)| [x, y, z]);
+    for _ in 0..10 {
+        let nodes = wobble_nodes(&nodes, &mut rng, &distribution);
 
-            tile_rays
-                .map(|(tile_ray, ray_index)| {
-                    if is_free[ray_index].load(Ordering::Relaxed) == false {
-                        // ray already intersects in other tile
+        let start = Instant::now();
+        let rays = node_rays(&nodes, max_link_length_km).collect::<Vec<_>>();
+        // println!(
+        //     "collected {:?} rays in {:?} for {:?}",
+        //     rays.len(),
+        //     start.elapsed(),
+        //     region_name
+        // );
+
+        let is_free = rays
+            .iter()
+            .map(|_| AtomicBool::new(true))
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+
+        let (total_tile_ray_count, checked_tile_ray_count) = region
+            .par_coordinates()
+            .progress_count(region.area() as u64)
+            .map(|tile_coordinates| {
+                (
+                    tile_coordinates,
+                    load_tile(&tiles_directory, tile_coordinates),
+                )
+            })
+            .map(|(tile_coordinates, tile)| {
+                let tile_rays = par_tile_rays_for_tile(
+                    tile_coordinates,
+                    rays.par_iter().map(|ray| ray.as_ray_2()),
+                );
+
+                tile_rays
+                    .map(|(tile_ray, ray_index)| {
+                        if is_free[ray_index].load(Ordering::Relaxed) == false {
+                            // ray already intersects in other tile
+                            // `1` is for counting the tile ray
+                            // `0` indicates that this tile ray is not being checked
+                            return (1, 0);
+                        }
+
+                        let whole_ray = &rays[ray_index];
+                        // whole_ray coordinates are in tile space, where 1.0 is 1000 m
+                        let whole_ray_length_in_meters = (whole_ray.diff_x * whole_ray.diff_x
+                            + whole_ray.diff_y * whole_ray.diff_y)
+                            .sqrt()
+                            * 1_000.0;
+                        let mut start_z = whole_ray.start_z + whole_ray.diff_z * tile_ray.start_t;
+                        let mut end_z = whole_ray.start_z + whole_ray.diff_z * tile_ray.end_t;
+                        start_z -= curvature_drop(tile_ray.start_t, whole_ray_length_in_meters);
+                        end_z -= curvature_drop(tile_ray.end_t, whole_ray_length_in_meters);
+                        let ray = tile_ray.ray.with_z(start_z, end_z - start_z);
+                        let free = tile.is_line_free(ray);
+                        if !free {
+                            is_free[ray_index].store(false, Ordering::Relaxed);
+                        }
+
                         // `1` is for counting the tile ray
-                        // `0` indicates that this tile ray is not being checked
-                        return (1, 0);
-                    }
+                        // `1` indicates that this tile ray has been checked
+                        (1, 1)
+                    })
+                    .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+            })
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
 
-                    let whole_ray = &rays[ray_index];
-                    // whole_ray coordinates are in tile space, where 1.0 is 1000 m
-                    let whole_ray_length_in_meters = (whole_ray.diff_x * whole_ray.diff_x
-                        + whole_ray.diff_y * whole_ray.diff_y)
-                        .sqrt()
-                        * 1_000.0;
-                    let mut start_z = whole_ray.start_z + whole_ray.diff_z * tile_ray.start_t;
-                    let mut end_z = whole_ray.start_z + whole_ray.diff_z * tile_ray.end_t;
-                    start_z -= curvature_drop(tile_ray.start_t, whole_ray_length_in_meters);
-                    end_z -= curvature_drop(tile_ray.end_t, whole_ray_length_in_meters);
-                    let ray = tile_ray.ray.with_z(start_z, end_z - start_z);
-                    let free = tile.is_line_free(ray);
-                    if !free {
-                        is_free[ray_index].store(false, Ordering::Relaxed);
-                    }
+        let duration = start.elapsed();
+        let free_count = is_free
+            .iter()
+            .filter(|free| free.load(Ordering::Relaxed))
+            .count();
+        let total_count = is_free.len();
+        let whole_ray_count = rays.len();
+        println!(
+            "{:.2}% free",
+            free_count as f64 / total_count as f64 * 100.0
+        );
+        // println!(
+        //     "{:.2}% free ({free_count} of {total_count})",
+        //     free_count as f64 / total_count as f64 * 100.0
+        // );
+        // println!(
+        //     "{:.2} tile rays checked per ray",
+        //     checked_tile_ray_count as f64 / whole_ray_count as f64
+        // );
+        // println!(
+        //     "{:.2} million tile rays checked per second",
+        //     checked_tile_ray_count as f64 / duration.as_secs_f64() / 1e6
+        // );
+        // println!(
+        //     "{:.2}% of tile rays checked ({checked_tile_ray_count} of {total_tile_ray_count})",
+        //     checked_tile_ray_count as f64 / total_tile_ray_count as f64 * 100.0
+        // );
+        // println!("took {:?}", duration);
 
-                    // `1` is for counting the tile ray
-                    // `1` indicates that this tile ray has been checked
-                    (1, 1)
-                })
-                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
-        })
-        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        // export results
+        // export_results(&region_name, max_link_length_km, &nodes, &is_free).await;
+    }
+}
 
-    let duration = start.elapsed();
-    let free_count = is_free
-        .iter()
-        .filter(|free| free.load(Ordering::Relaxed))
-        .count();
-    let total_count = is_free.len();
-    let whole_ray_count = rays.len();
-    println!(
-        "{:.2}% free ({free_count} of {total_count})",
-        free_count as f64 / total_count as f64 * 100.0
-    );
-    println!(
-        "{:.2} tile rays checked per ray",
-        checked_tile_ray_count as f64 / whole_ray_count as f64
-    );
-    println!(
-        "{:.2} million tile rays checked per second",
-        checked_tile_ray_count as f64 / duration.as_secs_f64() / 1e6
-    );
-    println!(
-        "{:.2}% of tile rays checked ({checked_tile_ray_count} of {total_tile_ray_count})",
-        checked_tile_ray_count as f64 / total_tile_ray_count as f64 * 100.0
-    );
-    println!("took {:?}", duration);
-
-    // export results
+#[allow(unused)]
+async fn export_results(
+    region_name: &str,
+    max_link_length_km: f64,
+    nodes: &[Node],
+    is_free: &[AtomicBool],
+) {
     type RayData = (u32, u32, f64);
 
     let ray_data = node_pairs(&nodes).filter_map(|(first_node, second_node)| {
