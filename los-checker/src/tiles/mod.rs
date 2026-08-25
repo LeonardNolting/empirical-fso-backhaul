@@ -25,6 +25,11 @@ impl TileRegion {
     pub fn area(&self) -> usize {
         ((self.x_max - self.x_min + 1) * (self.y_max - self.y_min + 1)) as usize
     }
+    
+    pub fn contains(&self, tile_coordinates: TileCoordinates) -> bool {
+        self.x_min <= tile_coordinates.x && tile_coordinates.x <= self.x_max &&
+            self.y_min <= tile_coordinates.y && tile_coordinates.y <= self.y_max
+    }
 
     pub fn coordinates(&self) -> impl Iterator<Item = TileCoordinates> {
         (self.x_min..=self.x_max)

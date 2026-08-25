@@ -8,6 +8,7 @@ use crate::tiles::{load_tile, TileRegion};
 use crate::transform::TileSpacePositionAcrossTiles;
 use clap::Parser;
 use indicatif::*;
+use itertools::Itertools;
 use rand::distr::{Bernoulli, Distribution, StandardUniform, Uniform};
 use rand::rngs::SmallRng;
 use rand::{make_rng, Rng, RngExt};
@@ -19,7 +20,6 @@ use std::io;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use rand_distr::Normal;
 use tokio::fs::create_dir_all;
 
 pub mod cli;
@@ -74,6 +74,27 @@ pub fn node_pairs(nodes: &[Node]) -> impl Iterator<Item = (Node, Node)> {
 pub fn node_rays(nodes: &[Node], max_length_km: f64) -> impl Iterator<Item = Ray3<f64>> {
     node_pairs(nodes).filter_map(move |(first_node, second_node)| {
         node_ray(first_node, second_node, max_length_km)
+    })
+}
+
+pub fn node_index_pairs(nodes: &[Node]) -> impl Iterator<Item = (usize, usize)> {
+    (0..nodes.len()).flat_map(move |first_node_index| {
+        (0..first_node_index).map(move |second_node_index| (first_node_index, second_node_index))
+    })
+}
+
+pub fn node_ray_node_indices(
+    nodes: &[Node],
+    max_length_km: f64,
+) -> impl Iterator<Item = (usize, usize)> {
+    node_index_pairs(nodes).filter_map(move |(first_node_index, second_node_index)| {
+        let first_node = nodes[first_node_index];
+        let second_node = nodes[second_node_index];
+        if node_ray(first_node, second_node, max_length_km).is_some() {
+            Some((first_node_index, second_node_index))
+        } else {
+            None
+        }
     })
 }
 
@@ -225,8 +246,8 @@ async fn main() {
     let mut rng = make_rng::<SmallRng>();
     // database horizontal error, normalized
     let radius_distribution_points = vec![(0.0, 0.25), (13.5, 0.82), (18.0, 0.95), (25.0, 1.0)];
-    // let radius_distribution = SegmentedDistribution::new(radius_distribution_points);
-    let radius_distribution = Normal::new(0.0, 1000.0).unwrap();
+    let radius_distribution = SegmentedDistribution::new(radius_distribution_points);
+    // let radius_distribution = Normal::new(0.0, 0.0).unwrap();
     let vertical_distribution_points = vec![
         (0.0, 0.22),
         (2.0, 0.6),
@@ -244,18 +265,89 @@ async fn main() {
 
     let horizontal_distribution =
         PolarDistribution(Uniform::new(0.0, TAU).unwrap(), radius_distribution);
-    // let vertical_distribution = ProductDistribution(
-    //     SegmentedDistribution::new(vertical_distribution_points),
-    //     Bernoulli::new(0.5).unwrap(),
-    // )
-    let vertical_distribution = Uniform::new_inclusive(0.0, 0.0).unwrap();
+    let vertical_distribution = ProductDistribution(
+        SegmentedDistribution::new(vertical_distribution_points),
+        Bernoulli::new(0.5).unwrap(),
+    )
+    .map(|(value, sign)| if sign { value } else { -value });
+    // let vertical_distribution = Uniform::new_inclusive(0.0, 0.0).unwrap();
     let distribution = ProductDistribution(horizontal_distribution, vertical_distribution)
         .map(|((x, y), z)| [x, y, z]);
-    for _ in 0..10 {
+    for i in 0..=10 {
         let nodes = wobble_nodes(&nodes, &mut rng, &distribution);
+
+        let node_indices_by_tile = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                (
+                    TileSpacePositionAcrossTiles::from(node.position()).tile(),
+                    index,
+                )
+            })
+            .into_group_map();
+        let mut node_terrain_heights = vec![0.0f32; nodes.len()];
+        /*let mut positive_height_difference_sum = 0.0;
+        let mut negative_height_difference_sum = 0.0;
+        let mut positive_height_difference_count = 0;
+        let mut negative_height_difference_count = 0;
+        let mut no_height_difference_count = 0;*/
+        for (tile_coordinates, node_indices) in node_indices_by_tile {
+            if !region.contains(tile_coordinates) {
+                continue;
+            }
+            let tile = load_tile(&tiles_directory, tile_coordinates);
+            for node_index in node_indices {
+                let node = &nodes[node_index];
+                let position_across_tiles = TileSpacePositionAcrossTiles::from(node.position());
+                let position_in_tile = position_across_tiles.position_in(tile_coordinates);
+                let pixel_x = position_in_tile.x as usize;
+                let pixel_y = position_in_tile.y as usize;
+                let height = tile.map().get(pixel_x, pixel_y);
+                node_terrain_heights[node_index] = height;
+                /*let difference = node.z - height as f64;
+                if difference > 0.0 {
+                    positive_height_difference_sum += difference;
+                    positive_height_difference_count += 1;
+                } else if difference < 0.0 {
+                    negative_height_difference_sum -= difference;
+                    negative_height_difference_count += 1;
+                } else {
+                    no_height_difference_count += 1;
+                }*/
+            }
+        }
+        /*println!(
+            "average positive height difference: {}",
+            positive_height_difference_sum / positive_height_difference_count as f64
+        );
+        println!(
+            "average negative height difference: {}",
+            negative_height_difference_sum / negative_height_difference_count as f64
+        );
+        println!("positive differences: {positive_height_difference_count}");
+        println!("negative differences: {negative_height_difference_count}");
+        println!("no differences: {no_height_difference_count}");*/
+
+        // let nodes = nodes
+        //     .iter()
+        //     .zip(&node_terrain_heights)
+        //     .map(|(&node, &terrain_height)| {
+        //         if node.z <= terrain_height as f64 {
+        //             Node {
+        //                 z: terrain_height as f64 + 2.0,
+        //                 ..node
+        //             }
+        //         } else {
+        //             node
+        //         }
+        //     })
+        //     .collect::<Vec<_>>();
 
         let start = Instant::now();
         let rays = node_rays(&nodes, max_link_length_km).collect::<Vec<_>>();
+        let ray_node_indices =
+            node_ray_node_indices(&nodes, max_link_length_km).collect::<Vec<_>>();
         // println!(
         //     "collected {:?} rays in {:?} for {:?}",
         //     rays.len(),
@@ -325,9 +417,28 @@ async fn main() {
         let total_count = is_free.len();
         let whole_ray_count = rays.len();
         println!(
-            "{:.2}% free",
+            "[{i}] {:.2}% free",
             free_count as f64 / total_count as f64 * 100.0
         );
+
+        // check if there are free lines with buried endpoints (there aren't)
+        /*for (ray_index, &(first_node_index, second_node_index)) in ray_node_indices.iter().enumerate() {
+            let ray = rays[ray_index];
+            let free = is_free[ray_index].load(Ordering::Relaxed);
+            for node_index in [first_node_index, second_node_index] {
+                let node = nodes[node_index];
+                let terrain_z = node_terrain_heights[node_index];
+                let buried = node.z < terrain_z as f64;
+                if buried && free {
+                    println!("first: {:?}", TileSpacePositionAcrossTiles::from(nodes[first_node_index].position()));
+                    println!("second: {:?}", TileSpacePositionAcrossTiles::from(nodes[second_node_index].position()));
+                    println!("node z: {}; terrain z: {}", node.z, terrain_z);
+                    println!("ray: {:?}", ray);
+                    exit(0);
+                }
+            }
+        }*/
+
         // println!(
         //     "{:.2}% free ({free_count} of {total_count})",
         //     free_count as f64 / total_count as f64 * 100.0
